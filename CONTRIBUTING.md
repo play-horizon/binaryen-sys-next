@@ -96,10 +96,11 @@ When CI fails on a new Binaryen release (the update workflow's **test** job), th
 change of the crate, made on the update's branch ([Finishing an update by hand](#finishing-an-update-by-hand)).
 What to do for each failure:
 
-- **The build fails**: Binaryen's build reads a file the vendored subset leaves out (add it to
-  the `subset` of `scripts/vendor-binaryen.sh` and vendor again), or needs a new CMake option or
-  library (`build.rs`). A new third-party directory brings its licence: add it to `Cargo.toml`'s
-  `license` and to [README.md](README.md#origin-and-licence).
+- **The build fails**: Binaryen's build reads a file the vendored subset leaves out, outside
+  `src/` and `scripts/`, which it takes whole (add it to the `subset` of
+  `scripts/vendor-binaryen.sh` and vendor again), or needs a new CMake option or library
+  (`build.rs`). A new third-party directory brings its licence: add it to `Cargo.toml`'s `license`
+  and to [README.md](README.md#origin-and-licence).
 - **A test, the documentation's example or a documentation link breaks**: a function they use was
   removed or changed. Update `tests/` or `src/lib.rs` to the new C API.
 - **A lint fails on the bindings**: `src/lib.rs` expects lints on the `bindings` module

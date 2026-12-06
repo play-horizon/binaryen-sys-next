@@ -51,23 +51,27 @@ C library's.
 ## Vendored sources
 
 `binaryen/` holds the part of a Binaryen release that the build script's static library build
-reads, byte for byte as Binaryen's repository has it at the release's tag, and nothing else:
+needs, byte for byte as Binaryen's repository has it at the release's tag:
 
-- the top `CMakeLists.txt`, `config.h.in`, and the three files that `CMakeLists.txt` reads
-  whatever its options: `scripts/binaryen-lit.in`, which it configures, and `test/lit/`'s
-  `CMakeLists.txt`, which it adds, with the `lit.site.cfg.py.in` that one configures;
-- `src/`, the library's sources, without `src/tools/` (the command-line tools) and `src/js/`
-  (binaryen.js);
+- `src/` and `scripts/`, whole: Binaryen's own code, which the build reads more of from one release
+  to the next (`version_134` began running `scripts/gen-version.cmake` and compiling the fuzzer
+  `src/tools/fuzzing/` into the library), so they are taken by directory, and what a release adds
+  there builds with no change of the crate;
+- the top `CMakeLists.txt`, `config.h.in`, and the two files of `test/lit/` that `CMakeLists.txt`
+  reads whatever its options: the `CMakeLists.txt` it adds, with the `lit.site.cfg.py.in` that one
+  configures;
 - `third_party/CMakeLists.txt`, `third_party/FP16/` (half-precision float headers) and
-  `third_party/llvm-project/` (the part of LLVM that reads and writes DWARF);
+  `third_party/llvm-project/` (the part of LLVM that reads and writes DWARF), named one by one, so
+  that third-party code new to the build, whose licence the crate must state, stops the update
+  for a person;
 - `LICENSE`, Binaryen's licence (Apache 2.0); FP16's and LLVM's licences and notices are inside
   their directories ([Origin and licence](#origin-and-licence)).
 
-Left out are the tests, the fuzzers, the tools, binaryen.js, the documentation, and Binaryen's own
-submodules (googletest, fuzztest, mimalloc, the spec test suite), which only its tests, fuzzers
-and mimalloc build use. That is 722 files; the packaged crate is 9.8 MiB, 2.1 MiB compressed. The
-list is in `scripts/vendor-binaryen.sh`. `.gitattributes` keeps git from changing the files'
-line endings on any platform.
+Left out are the tests, the documentation, Binaryen's own submodules (googletest, fuzztest,
+mimalloc, the spec test suite) and its other third-party code, which only its tests, fuzzers
+and mimalloc build use. That is about 800 files; the packaged crate is about 11 MiB, 2.5 MiB
+compressed (crates.io takes up to 10 MB). The list is in `scripts/vendor-binaryen.sh`.
+`.gitattributes` keeps git from changing the files' line endings on any platform.
 
 `binaryen-release` records the release: its tag (`version_<N>`) and the commit the tag names in
 `WebAssembly/binaryen`. `scripts/vendor-binaryen.sh --check` checks the vendored tree against
@@ -184,9 +188,10 @@ So a release that only adds to the C API updates the crate by itself, and one th
 changes anything waits for a person. Together with the build, the tests, the documentation's example
 and its links, and the lints (which fail on a lint expectation the bindings no longer need, or on
 one they now need), it makes CI fail whenever a release changes the C API in a way the crate's
-hand-written parts don't cover. Binaryen's `version_133` declares four functions its library doesn't
-define (`BinaryenStringIterMove`, `BinaryenStringIterNext`, `BinaryenStringSliceIter` and
-`BinaryenStringWTF8Advance`), which `scripts/c-api-unbound.txt` lists.
+hand-written parts don't cover. Binaryen's releases since `version_133` declare four functions
+their library doesn't define (`BinaryenStringIterMove`, `BinaryenStringIterNext`,
+`BinaryenStringSliceIter` and `BinaryenStringWTF8Advance`), which `scripts/c-api-unbound.txt`
+lists.
 
 ### Keeping the schedules alive
 

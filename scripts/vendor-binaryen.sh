@@ -13,20 +13,23 @@ set -euo pipefail
 
 upstream=https://github.com/WebAssembly/binaryen.git
 
-# What the static library build reads (build.rs's CMake options): the top CMakeLists.txt and the
-# files it configures unconditionally, the library's sources, and the third-party code it compiles
-# (FP16's headers, LLVM's DWARF support). Left out: the tools, binaryen.js, the tests, the fuzzers,
-# and the submodules (googletest, fuzztest, mimalloc, the spec test suite), which only the tests,
-# the fuzzers and the mimalloc build use. Binaryen's LICENSE, and the licences inside FP16 and
-# llvm-project, are part of it. Patterns are git's sparse-checkout patterns (no-cone mode).
+# What the static library build reads (build.rs's CMake options). Binaryen's own code is taken by
+# directory, `src/` and `scripts/` whole, because the build reads more of them from one release to
+# the next (version_134 began running `scripts/gen-version.cmake` and compiling the library's
+# fuzzer from `src/tools/fuzzing/`): what it adds there needs no change of this list. The rest is
+# taken file by file: the top CMakeLists.txt and the files it configures unconditionally, and the
+# third-party code the library compiles (FP16's headers, LLVM's DWARF support), whose licences the
+# crate states, so that new third-party code in the build stops the update for a person. Left out:
+# the tests, the documentation, the submodules (googletest, fuzztest, mimalloc, the spec test
+# suite) and the other third-party code, which only the tests, the fuzzers and the mimalloc build
+# use. Binaryen's LICENSE, and the licences inside FP16 and llvm-project, are part of it. Patterns
+# are git's sparse-checkout patterns (no-cone mode).
 subset=(
 	/CMakeLists.txt
 	/LICENSE
 	/config.h.in
-	/scripts/binaryen-lit.in
+	/scripts/
 	/src/
-	'!/src/js/'
-	'!/src/tools/'
 	/test/lit/CMakeLists.txt
 	/test/lit/lit.site.cfg.py.in
 	/third_party/CMakeLists.txt
