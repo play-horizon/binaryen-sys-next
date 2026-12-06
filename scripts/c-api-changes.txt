@@ -5,4 +5,5 @@
 # release don't count. After the `release version_<N>` line, one entry per item: `removed` or
 # `changed`, the item's name, then what the maintainer checked (CONTRIBUTING.md, "When the C API
 # loses or changes an item").
-release version_133
+release version_134
+changed BinaryenRefNull  Its parameter is a BinaryenHeapType, as the library always took (Binaryen #9150 corrected the declaration); both types are uintptr_t, so the ABI is unchanged. The crate calls it nowhere.

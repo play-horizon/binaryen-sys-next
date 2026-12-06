@@ -1080,8 +1080,10 @@ unsafe extern "C-unwind" {
         size: BinaryenExpressionRef,
         memoryName: *const ::core::ffi::c_char,
     ) -> BinaryenExpressionRef;
-    pub fn BinaryenRefNull(module: BinaryenModuleRef, type_: BinaryenType)
-    -> BinaryenExpressionRef;
+    pub fn BinaryenRefNull(
+        module: BinaryenModuleRef,
+        type_: BinaryenHeapType,
+    ) -> BinaryenExpressionRef;
     pub fn BinaryenRefIsNull(
         module: BinaryenModuleRef,
         value: BinaryenExpressionRef,
@@ -2589,6 +2591,11 @@ unsafe extern "C-unwind" {
         text: *const ::core::ffi::c_char,
         features: BinaryenFeatures,
     ) -> BinaryenModuleRef;
+    pub fn BinaryenModuleTranslateToFuzz(
+        module: BinaryenModuleRef,
+        input: *const ::core::ffi::c_char,
+        inputSize: usize,
+    );
     pub fn BinaryenModulePrint(module: BinaryenModuleRef);
     pub fn BinaryenModulePrintStackIR(module: BinaryenModuleRef);
     pub fn BinaryenModulePrintAsmjs(module: BinaryenModuleRef);

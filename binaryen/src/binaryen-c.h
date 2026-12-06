@@ -1003,7 +1003,7 @@ BinaryenMemoryFill(BinaryenModuleRef module,
                    BinaryenExpressionRef size,
                    const char* memoryName);
 BINARYEN_API BinaryenExpressionRef BinaryenRefNull(BinaryenModuleRef module,
-                                                   BinaryenType type);
+                                                   BinaryenHeapType type);
 BINARYEN_API BinaryenExpressionRef
 BinaryenRefIsNull(BinaryenModuleRef module, BinaryenExpressionRef value);
 BINARYEN_API BinaryenExpressionRef BinaryenRefAs(BinaryenModuleRef module,
@@ -3298,6 +3298,11 @@ BINARYEN_API BinaryenModuleRef BinaryenModuleParse(const char* text);
 // Parse a module in s-expression text format, enabling the given feature set.
 BINARYEN_API BinaryenModuleRef
 BinaryenModuleParseWithFeatures(const char* text, BinaryenFeatures features);
+
+// Generate fuzz code using the module's enabled features and default settings.
+// input may be NULL when inputSize is zero.
+BINARYEN_API void BinaryenModuleTranslateToFuzz(
+  BinaryenModuleRef module, const char* input, size_t inputSize);
 
 // Print a module to stdout in s-expression text format. Useful for debugging.
 BINARYEN_API void BinaryenModulePrint(BinaryenModuleRef module);

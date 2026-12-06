@@ -33,6 +33,7 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ir/import-names.h"
@@ -40,6 +41,7 @@
 #include "support/index.h"
 #include "support/mixed_arena.h"
 #include "support/name.h"
+#include "support/small_vector.h"
 #include "wasm-features.h"
 #include "wasm-type.h"
 
@@ -74,8 +76,6 @@ enum class MemoryOrder : uint8_t {
   AcqRel,
   SeqCst,
 };
-
-enum class IRProfile { Normal, Poppy };
 
 // Operators
 
@@ -2414,6 +2414,10 @@ struct CodeAnnotation {
   // to keep size small, and tell VMs to inline at runtime.)
   std::optional<uint8_t> toolchainInline;
 
+  // A function or call that does not return: it may trap, throw an exception,
+  // or loop infinitely, etc., so execution does not continue after the call.
+  bool noReturn = false;
+
   bool operator==(const CodeAnnotation& other) const {
     return equalOnSemanticsPreserving(other) && equalOnSemanticsAltering(other);
   }
@@ -2427,7 +2431,8 @@ struct CodeAnnotation {
   // Compares annotations that *do* alter semantics.
   bool equalOnSemanticsAltering(const CodeAnnotation& other) const {
     return removableIfUnused == other.removableIfUnused &&
-           jsCalled == other.jsCalled && idempotent == other.idempotent;
+           jsCalled == other.jsCalled && idempotent == other.idempotent &&
+           noReturn == other.noReturn;
   }
 
   // Checks if no annotation is actually set.
@@ -2438,7 +2443,6 @@ class Function : public Importable {
 public:
   // A non-nullable reference to a function type. Exact for defined functions.
   Type type = Type(Signature(), NonNullable, Exact);
-  IRProfile profile = IRProfile::Normal;
   std::vector<Type> vars; // non-param locals
 
   // The body of the function
@@ -2448,11 +2452,29 @@ public:
   std::unordered_map<Index, Name> localNames;
   std::unordered_map<Name, Index> localIndices;
 
+  // The label names in this function that were given explicitly - in the text
+  // format, in the binary name section, or through the C API - as opposed to
+  // the ones we generated ourselves. Only these are worth writing out to the
+  // name section. Label names are unique inside a function, so this keeps
+  // identifying the right labels even as optimizations replace the expressions
+  // that carry them. A name in here may no longer exist in the body, which is
+  // harmless.
+  std::unordered_set<Name> explicitLabelNames;
+
   // Source maps debugging info: map expression nodes to their file, line, col,
   // symbol name.
   struct DebugLocation {
-    BinaryLocation fileIndex = -1, lineNumber = -1, columnNumber = -1;
+    BinaryLocation fileIndex = BinaryLocation(-1),
+                   lineNumber = BinaryLocation(-1),
+                   columnNumber = BinaryLocation(-1);
     std::optional<BinaryLocation> symbolNameIndex;
+    DebugLocation() = default;
+    DebugLocation(BinaryLocation fileIndex,
+                  BinaryLocation lineNumber,
+                  BinaryLocation columnNumber,
+                  std::optional<BinaryLocation> symbolNameIndex = std::nullopt)
+      : fileIndex(fileIndex), lineNumber(lineNumber),
+        columnNumber(columnNumber), symbolNameIndex(symbolNameIndex) {}
     bool operator==(const DebugLocation& other) const {
       return fileIndex == other.fileIndex && lineNumber == other.lineNumber &&
              columnNumber == other.columnNumber &&
@@ -2474,11 +2496,15 @@ public:
                 << "\n";
     }
   };
-  // One can explicitly set the debug location of an expression to
-  // nullopt to stop the propagation of debug locations.
-  std::unordered_map<Expression*, std::optional<DebugLocation>> debugLocations;
-  std::optional<DebugLocation> prologLocation;
-  std::optional<DebugLocation> epilogLocation;
+  // DebugLocations holds the source location stack for an expression, ordered
+  // from outermost caller to innermost inlined frame (a single element for
+  // non-inlined code, or multiple elements when inlined). One can explicitly
+  // set the debug location of an expression to an empty vector to stop the
+  // propagation of debug locations.
+  using DebugLocations = SmallVector<DebugLocation, 1>;
+  std::unordered_map<Expression*, DebugLocations> debugLocations;
+  DebugLocations prologLocation;
+  DebugLocations epilogLocation;
 
   // General debugging info support: track instructions and the function itself.
   std::unordered_map<Expression*, BinaryLocations::Span> expressionLocations;

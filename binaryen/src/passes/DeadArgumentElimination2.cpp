@@ -32,10 +32,9 @@
 // functions replacement types to make sure they are not incorrectly updated by
 // the global type rewriting.
 //
-// As a POC, only do the backward analysis to find unused parameters. To match
-// and exceed the power of DAE, we will need to extend this backward analysis to
-// find unused results as well, and also add a forward analysis that propagates
-// constants and types through parameters and results.
+// As a POC, only do the backward analysis to find unused parameters and
+// results. To match and exceed the power of DAE, we will need to add a forward
+// analysis that propagates constants and types through parameters and results.
 
 #include <algorithm>
 #include <memory>
@@ -44,12 +43,13 @@
 
 #include "analysis/lattices/bool.h"
 #include "ir/effects.h"
-#include "ir/eh-utils.h"
+#include "ir/gc-type-utils.h"
 #include "ir/intrinsics.h"
 #include "ir/label-utils.h"
 #include "ir/local-graph.h"
 #include "ir/module-utils.h"
 #include "ir/type-updating.h"
+#include "ir/utils.h"
 #include "pass.h"
 #include "support/index.h"
 #include "support/mixed_arena.h"
@@ -191,7 +191,7 @@ struct FunctionInfo {
   // require creating new imports for new signatures, etc. Functions that are
   // called via these intrinsics will not be optimized.
   // TODO: Fix this.
-  std::atomic<bool> usedInIntrinsic = false;
+  std::unordered_set<HeapType> callWithoutEffectsTypes;
 
   // Unreferenced functions can be optimized separately from referenced
   // functions with the same type. For unreferenced functions in that situation,
@@ -204,6 +204,15 @@ struct FunctionInfo {
 
   // Root function types that this function indirectly tail-calls.
   std::vector<HeapType> tailCalleeTypes;
+
+  // Replacing a removed expression with its kept children can change its type
+  // from none to unreachable, requiring enclosing expressions to be
+  // refinalized.
+  bool refinalize = false;
+
+  // Whether this function can never return normally (e.g. always traps/throws
+  // or loops, is marked @binaryen.noreturn, or has an uninhabitable result).
+  bool neverReturns = false;
 };
 
 // Analysis results and call graph information for a tree of related function
@@ -215,6 +224,10 @@ struct RootFuncTypeInfo {
 
   // Analysis result for the function result.
   Used::Element resultUsage;
+
+  // Whether all referenced functions in this type tree can never return
+  // normally. (This will be set to false if any referenced function returns.)
+  bool neverReturns = true;
 
   // The list of referenced functions with types in this tree. When a parameter
   // in this type tree is used, the parameter becomes used in these functions
@@ -240,6 +253,13 @@ struct RootFuncTypeInfo {
 };
 
 struct DAE2 : public Pass {
+  // This pass changes locals and parameters.
+  bool invalidatesDWARF() override { return true; }
+
+  // Optimizer already handles non-nullable local fixups on modified functions
+  // before global type rewriting updates referenced function types.
+  bool requiresNonNullableLocalFixups() override { return false; }
+
   // Analysis lattice.
   Used used;
 
@@ -390,6 +410,9 @@ struct GraphBuilder : public WalkerPass<ExpressionStackWalker<GraphBuilder>> {
 
   bool optimizeReferencedFuncs;
 
+  // Whether this function has at least one potentially normal return path.
+  bool canReturn = false;
+
   GraphBuilder(const Used& used,
                const std::unordered_map<Name, Index>& funcIndices,
                std::vector<FunctionInfo>& funcInfos,
@@ -402,11 +425,29 @@ struct GraphBuilder : public WalkerPass<ExpressionStackWalker<GraphBuilder>> {
       used, funcIndices, funcInfos, optimizeReferencedFuncs);
   }
 
+  static bool hasUnreachableOperand(const ExpressionList& operands) {
+    return std::any_of(operands.begin(), operands.end(), [](Expression* op) {
+      return op->type == Type::unreachable;
+    });
+  }
+
   void runOnFunction(Module* wasm, Function* func) override {
     assert(index == Index(-1));
     index = funcIndices.at(func->name);
     localGraph.emplace(func);
     WalkerPass<ExpressionStackWalker<GraphBuilder>>::runOnFunction(wasm, func);
+    if (func->body->type != Type::unreachable) {
+      canReturn = true;
+    }
+    if (!canReturn) {
+      funcInfos[index].neverReturns = true;
+    }
+  }
+
+  void visitReturn(Return* curr) {
+    if (!curr->value || curr->value->type != Type::unreachable) {
+      canReturn = true;
+    }
   }
 
   void visitRefFunc(RefFunc* curr) {
@@ -617,8 +658,14 @@ struct GraphBuilder : public WalkerPass<ExpressionStackWalker<GraphBuilder>> {
 
   void visitCall(Call* curr) {
     if (Intrinsics(*getModule()).isCallWithoutEffects(curr)) {
-      auto target = curr->operands.back()->cast<RefFunc>()->func;
-      funcInfos[funcIndices.at(target)].usedInIntrinsic = true;
+      auto* target = curr->operands.back();
+      if (target->type.isSignature()) {
+        funcInfos[index].callWithoutEffectsTypes.insert(
+          target->type.getHeapType());
+      }
+    }
+    if (curr->isReturn && !hasUnreachableOperand(curr->operands)) {
+      canReturn = true;
     }
     auto* callee = getModule()->getFunction(curr->target);
     if (callee->getResults().isConcrete()) {
@@ -632,7 +679,15 @@ struct GraphBuilder : public WalkerPass<ExpressionStackWalker<GraphBuilder>> {
     }
   }
 
-  void handleIndirectCall(Expression* curr, HeapType type, bool isReturn) {
+  void handleIndirectCall(Expression* curr,
+                          HeapType type,
+                          bool isReturn,
+                          Expression* target,
+                          const ExpressionList& operands) {
+    if (isReturn && target->type != Type::unreachable &&
+        !hasUnreachableOperand(operands)) {
+      canReturn = true;
+    }
     auto sig = type.getSignature();
     if (sig.results.isConcrete()) {
       HeapType rootType = getRootType(type);
@@ -651,13 +706,18 @@ struct GraphBuilder : public WalkerPass<ExpressionStackWalker<GraphBuilder>> {
   }
 
   void visitCallIndirect(CallIndirect* curr) {
-    handleIndirectCall(curr, curr->heapType, curr->isReturn);
+    handleIndirectCall(
+      curr, curr->heapType, curr->isReturn, curr->target, curr->operands);
   }
 
   void visitCallRef(CallRef* curr) {
     auto targetType = curr->target->type;
     if (targetType.isSignature()) {
-      handleIndirectCall(curr, targetType.getHeapType(), curr->isReturn);
+      handleIndirectCall(curr,
+                         targetType.getHeapType(),
+                         curr->isReturn,
+                         curr->target,
+                         curr->operands);
     }
   }
 };
@@ -680,6 +740,16 @@ void DAE2::analyzeModule() {
 
   // Find additional function references at the module level.
   builder.walkModuleCode(wasm);
+
+  // Mark functions with uninhabitable results or @binaryen.noreturn as never
+  // returning even if their bodies appear to reach the end.
+  for (Index i = 0; i < wasm->functions.size(); ++i) {
+    auto* func = wasm->functions[i].get();
+    if (GCTypeUtils::isTriviallyUninhabitable(func->getResults()) ||
+        Intrinsics::getAnnotations(func).noReturn) {
+      funcInfos[i].neverReturns = true;
+    }
+  }
 
   // Update the locations for which we observed direct usage.
   for (Index i = 0; i < wasm->functions.size(); ++i) {
@@ -710,15 +780,6 @@ void DAE2::analyzeModule() {
     if (export_->kind == ExternalKind::Function) {
       auto i = funcIndices.at(*export_->getInternalName());
       funcInfos[i].referenced = true;
-    }
-  }
-
-  // Functions called with call.without.effects cannot yet be optimized. Mark
-  // their parameters and results as used.
-  for (Index i = 0; i < wasm->functions.size(); ++i) {
-    if (funcInfos[i].usedInIntrinsic) {
-      markParamsUsed(i);
-      markResultsUsed(i);
     }
   }
 
@@ -768,6 +829,12 @@ void DAE2::analyzeModule() {
     for (auto type : funcInfos[i].contTypes) {
       unrewritableRoots.insert(getRootType(type.getContinuation().type));
     }
+
+    // Functions called with call.without.effects cannot yet be optimized. Mark
+    // their parameters and results as used.
+    for (auto type : funcInfos[i].callWithoutEffectsTypes) {
+      unrewritableRoots.insert(getRootType(type));
+    }
   }
 
   // The types of the call.without.effects imports are excluded from the set of
@@ -795,7 +862,11 @@ void DAE2::prepareReverseGraph() {
     funcInfos[i].paramSources.resize(funcInfos[i].paramUsages.size());
     if (funcInfos[i].referenced) {
       auto root = getRootType(wasm->functions[i]->type.getHeapType());
-      getTypeTreeInfo(root).referencedFuncs.push_back(i);
+      auto& typeTreeInfo = getTypeTreeInfo(root);
+      typeTreeInfo.referencedFuncs.push_back(i);
+      if (!funcInfos[i].neverReturns) {
+        typeTreeInfo.neverReturns = false;
+      }
     }
   }
   for (Index callerIndex = 0; callerIndex < funcInfos.size(); ++callerIndex) {
@@ -992,10 +1063,10 @@ struct Optimizer
   // types to match. Function types are updated after this pass runs.
   bool requiresNonNullableLocalFixups() override { return false; }
 
-  const DAE2& parent;
+  DAE2& parent;
 
   // The info for the function we are running on.
-  const FunctionInfo* funcInfo = nullptr;
+  FunctionInfo* funcInfo = nullptr;
 
   // Map old local indices to new local indices for the function we are
   // currently optimizing. Kept parameters and locals may need to have their
@@ -1015,7 +1086,16 @@ struct Optimizer
   // We will need to generate fresh labels for trampoline blocks.
   std::optional<LabelUtils::LabelManager> labels;
 
-  Optimizer(const DAE2& parent) : parent(parent) {}
+  Optimizer(DAE2& parent) : parent(parent) {}
+
+  void replaceCurrent(Expression* rep) {
+    // If we introduce any new unreachability, we will have to refinalize.
+    if (rep->type == Type::unreachable &&
+        getCurrent()->type != Type::unreachable) {
+      funcInfo->refinalize = true;
+    }
+    Super::replaceCurrent(rep);
+  }
 
   std::unique_ptr<Pass> create() override {
     return std::make_unique<Optimizer>(parent);
@@ -1097,7 +1177,7 @@ struct Optimizer
       // Add new vars to replace the removed params.
       for (Index i = removedParams.size(); i > 0; --i) {
         auto& [type, name] = removedParams[i - 1];
-        if (type.isNonNullable()) {
+        if (type.isNonNullableRef()) {
           hasNewNonNullableLocal = true;
         }
         Builder::addVar(func, name, type);
@@ -1112,9 +1192,6 @@ struct Optimizer
     Super::runOnFunction(wasm, func);
 
     assert(!hasRemovedResult || !func->body->type.isConcrete());
-
-    // We may have moved pops around. Fix them.
-    EHUtils::handleBlockNestedPops(func, *wasm);
 
     // We may have introduced a new non-nullable local whose sets do not
     // structurally dominate its gets. Fix it.
@@ -1257,13 +1334,35 @@ struct Optimizer
     replaceCurrent(block);
   }
 
-  void visitCall(Call* curr) {
-    auto& calleeInfo = parent.funcInfos[parent.funcIndices.at(curr->target)];
-    if (!calleeInfo.resultUsage && curr->type.isConcrete()) {
+  void finishCall(Expression* curr,
+                  ExpressionList& operands,
+                  bool hasUsedResult,
+                  const Params& paramUsages,
+                  bool neverReturns) {
+    bool removedResult = false;
+    if (!hasUsedResult && curr->type.isConcrete()) {
       curr->type = Type::none;
       markParentsRemoved();
+      removedResult = true;
     }
-    removeOperands(curr, curr->operands, calleeInfo.paramUsages);
+    removeOperands(curr, operands, paramUsages);
+    // Removing a concrete result from a call that can never return loses
+    // unreachability unless we append an unreachable after the call.
+    if (removedResult && neverReturns &&
+        getCurrent()->type != Type::unreachable) {
+      Builder builder(*getModule());
+      replaceCurrent(
+        builder.makeSequence(getCurrent(), builder.makeUnreachable()));
+    }
+  }
+
+  void visitCall(Call* curr) {
+    auto& calleeInfo = parent.funcInfos[parent.funcIndices.at(curr->target)];
+    finishCall(curr,
+               curr->operands,
+               calleeInfo.resultUsage,
+               calleeInfo.paramUsages,
+               calleeInfo.neverReturns);
   }
 
   void handleIndirectCall(Expression* curr,
@@ -1273,21 +1372,12 @@ struct Optimizer
       return;
     }
     auto it = parent.typeTreeInfos.find(getRootType(type));
-    if (it == parent.typeTreeInfos.end()) {
-      // No analysis results for this type, so none of its parameters or results
-      // are used.
-      if (curr->type.isConcrete()) {
-        curr->type = Type::none;
-        markParentsRemoved();
-      }
-      removeOperands(curr, operands, {});
-    } else {
-      if (!it->second.resultUsage && curr->type.isConcrete()) {
-        curr->type = Type::none;
-        markParentsRemoved();
-      }
-      removeOperands(curr, operands, it->second.paramUsages);
-    }
+    assert(it != parent.typeTreeInfos.end());
+    finishCall(curr,
+               operands,
+               it->second.resultUsage,
+               it->second.paramUsages,
+               it->second.neverReturns);
   }
 
   void visitCallRef(CallRef* curr) {
@@ -1573,37 +1663,63 @@ Expression* Optimizer::getReplacement(Expression* curr) {
   return collector.collectExprsOrNull();
 }
 
+struct Refinalizer : public ReFinalize {
+  const DAE2& parent;
+
+  Refinalizer(const DAE2& parent) : parent(parent) {}
+
+  std::unique_ptr<Pass> create() override {
+    return std::make_unique<Refinalizer>(parent);
+  }
+
+  void runOnFunction(Module* wasm, Function* func) override {
+    if (parent.funcInfos[parent.funcIndices.at(func->name)].refinalize) {
+      ReFinalize::runOnFunction(wasm, func);
+    }
+  }
+};
+
 void DAE2::optimize() {
+  TIME(Timer timer);
+
   Optimizer optimizer(*this);
   if (!optimizeReferencedFuncs) {
     // Cannot globally rewrite types or optimize referenced functions, so just
     // run the optimizer to optimize unreferenced functions.
     optimizer.run(getPassRunner(), wasm);
-    return;
+
+    TIME(std::cerr << "  optimize: " << timer.lastElapsed() << "\n");
+  } else {
+    // Global type rewriting
+    DAETypeUpdater typeUpdater(*this);
+    auto [oldTypes, newTypes] = typeUpdater.rebuildTypes();
+
+    TIME(std::cerr << "  rebuild types: " << timer.lastElapsed() << "\n");
+
+    makeUnreferencedFunctionTypes(oldTypes, newTypes);
+
+    TIME(std::cerr << "  make replacements: " << timer.lastElapsed() << "\n");
+
+    optimizer.run(getPassRunner(), wasm);
+
+    TIME(std::cerr << "  optimize: " << timer.lastElapsed() << "\n");
+
+    // Update the types for referenced functions and all the locations that
+    // might hold them. The types of non-referenced functions have already been
+    // updated separately.
+    typeUpdater.mapTypes(newTypes);
+
+    TIME(std::cerr << "  update types: " << timer.lastElapsed() << "\n");
   }
 
-  TIME(Timer timer);
+  // Refinalize after global type rewriting rather than in
+  // Optimizer::runOnFunction so that indirect calls whose results were removed
+  // do not have their types reset to the original signature results, and so
+  // that ref.func instructions see the final rewritten function types rather
+  // than temporary scratch types (or race on concurrent function type updates).
+  Refinalizer(*this).run(getPassRunner(), wasm);
 
-  // Global type rewriting
-  DAETypeUpdater typeUpdater(*this);
-  auto [oldTypes, newTypes] = typeUpdater.rebuildTypes();
-
-  TIME(std::cerr << "  rebuild types: " << timer.lastElapsed() << "\n");
-
-  makeUnreferencedFunctionTypes(oldTypes, newTypes);
-
-  TIME(std::cerr << "  make replacements: " << timer.lastElapsed() << "\n");
-
-  optimizer.run(getPassRunner(), wasm);
-
-  TIME(std::cerr << "  optimize: " << timer.lastElapsed() << "\n");
-
-  // Update the types for referenced functions and all the locations that might
-  // hold them. The types of non-referenced functions have already been updated
-  // separately.
-  typeUpdater.mapTypes(newTypes);
-
-  TIME(std::cerr << "  update types: " << timer.lastElapsed() << "\n");
+  TIME(std::cerr << "  refinalize: " << timer.lastElapsed() << "\n");
 }
 
 // Generate new (possibly optimized) types for each unreferenced function so
