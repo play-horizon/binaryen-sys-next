@@ -16,6 +16,19 @@ bindings, the declaration of `free`), `build.rs`, the tests in `tests/`, the scr
 workflows, `deny.toml`, `scripts/c-api-unbound.txt`, `scripts/c-api-changes.txt` and the
 documentation.
 
+## What you can change
+
+| Welcome as a pull request | Open an issue first | Kept by the maintainers |
+| --- | --- | --- |
+| Tests, documentation, building on more systems (`build.rs`), fixes to the scripts | The list of functions the crate exposes, a new dependency | Workflows, releases and versions, the licence |
+
+What the maintainers keep still welcomes issues: report the problem, and one of us fixes it. Leave the
+version as it is: a maintainer adds the commit that bumps it
+([Versions and releases](#versions-and-releases)).
+
+Nobody edits `binaryen/` or `src/bindings.rs` by hand. A fix to Binaryen goes upstream, and a change
+of the bindings is a change of the scripts, committed with the regenerated file.
+
 ## Setting up
 
 - Rust: `rust-toolchain.toml` pins the toolchain, which rustup installs by itself.
